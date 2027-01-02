@@ -84,7 +84,8 @@ src/
 │   ├── physics.ts          Power model: solveSpeed, estimateRide, powerAtGrade, BIKES
 │   ├── safety.ts           classifySafety / classifySurface from OSM way tags
 │   ├── poi.ts              POI categories → Overpass QL; parse/categorise results
-│   ├── live.ts             Live tracker: progress, off-route, remainingAscent, findClimbs
+│   ├── live.ts             Live tracker: movement, progress, course, reroute rules, ride comparison
+│   ├── turns.ts            Turn instructions from BRouter voicehints
 │   ├── url.ts              ?wp=…&p=…&map=… encode/decode
 │   ├── gpx.ts              toGPX (planned + recorded tracks), downloadText
 │   ├── storage.ts          Safe localStorage load/save
@@ -165,7 +166,8 @@ maths, parsing or classification, put it in `lib/` and add a spec.
 - `?wp=lat,lng~Name|lat,lng~Name&p=<profile>&map=<basemap>`
 - Decoding validates the Swiss bounds and the parameter format.
 - The last complete waypoint list is also saved in `localStorage` (`zv.waypoints`).
-- Other persisted keys: `zv.rider`, `zv.pace`, `zv.profiles`, `zv.basemap`, `zv.overlays`, `zv.poicats`.
+- Other persisted keys: `zv.rider`, `zv.pace`, `zv.profiles`, `zv.basemap`, `zv.overlays`, `zv.poicats`,
+  `zv.liveUpdate`.
 
 ### Physics (#4, #5) — `lib/physics.ts`
 
@@ -200,14 +202,28 @@ P_wheel = v·(m·g·(sin θ + Crr·cos θ) + ½ρ·CdA·v²) = η·(P_rider + P_
 
 ### Live mode (#6) — `lib/live.ts`, `LiveHUD.tsx`
 
+- **Two views** (`liveView`): `nav` (default) follows the rider heading-up with a turn banner on
+  the label-free `simple` basemap. `overview` is north-up and fits rider, route and destination.
+  Dragging the map pauses following (`following`) until "Recenter" or a view switch.
 - `updateTracker` first snaps near the last matched segment (a windowed search), so
   overlapping out-and-back routes don't jump ahead.
+- **Movement only counts when confirmed** (`trackMovement`): the position must leave the accuracy
+  radius (min. 10 m) at 1–25 m/s, and a second move must go in a similar direction. Laptops locate
+  by Wi-Fi and jump ~40 m while sitting still. Never derive speed from two raw fixes.
 - Off-route means the offset exceeds `max(40 m, GPS accuracy)` for 8 s. Progress freezes
   while off route.
-- On reroute, App replaces the waypoints with `[My position, …remaining stops]`. Rerouting
-  is limited to once per 30 s, out of respect for BRouter fair use.
+- `rerouteReason` decides when to recalculate from the current position: off-route (at most every
+  30 s), or every `zv.liveUpdate` minutes (default 5, 0 = off). Both need real movement since the
+  last request, out of respect for BRouter fair use.
+- On reroute, App replaces the waypoints with `[My position, …remainingStops()]`. The plan is saved
+  at the start (`ridePlan`) and restored when the ride ends.
+- In live mode `useRoutes` keeps the current route until a new one arrives. brouter.de sometimes
+  drops requests under load, and the rider must not lose the line.
 - ETA blends model speed with the measured moving average after 1 minute of riding.
-- The recorded track (with timestamps) can be exported as GPX from `RideSummary`.
+- `RideSummary` compares planned and ridden distance, time, average and climb, and shows the share
+  of the ride within 40 m of the plan. The track can be exported as GPX.
+- Ridden climb uses route heights while on the route and GPS altitude otherwise. They use
+  different zero levels, so `trackAscent` never compares across sources.
 
 ### Mobile
 
@@ -226,11 +242,13 @@ P_wheel = v·(m·g·(sin θ + Crr·cos θ) + ½ρ·CdA·v²) = η·(P_rider + P_
 | `[baseMap]`                  | `'auto'` runs the failover chain, otherwise loads the one provider |
 | `[overlays]`                 | Add/remove overlay tile layers                                     |
 | `[waypoints]`                | Rebuild all markers (A, B, C…; first dark, last red, via blue)     |
-| `[routes]`                   | Draw halo+line per route; fit bounds (not in follow mode)          |
+| `[routes]`                   | Draw halo+line per route; fit bounds (not in live mode)            |
 | `[activeRouteIdx, colorBy]`  | Re-style polylines; hide active line when class colouring is on    |
 | `[activeRoute, colorBy]`     | Draw safety/surface runs                                           |
 | `[pois]`                     | POI markers with DOM popups ("+ Add as stop")                      |
-| `[userFix, follow]`          | Blue dot + accuracy circle; pan in follow mode                     |
+| `[userFix, camera]`          | Blue dot + accuracy circle (hidden in nav view)                    |
+| `[navSize]`, `[navPos, …]`   | Nav view: size, pan and rotate the map container                   |
+| `[camera, layout, …]`        | Overview: fit rider, route and destination around the HUD          |
 | `[recenterNonce]`            | flyTo the user on the next fix                                     |
 
 Gotchas:
@@ -238,6 +256,9 @@ Gotchas:
   failover layer. Basemap choice is now React state (sidebar "Map & layers").
 - The `invalidateSize` timers **must** be cleared in cleanup. Under StrictMode the first map
   instance is removed immediately, and a late call throws `_leaflet_pos`.
+- **Nav view rotation**: Leaflet can't rotate, so the container becomes a square centred on the
+  rider and CSS rotates it. Dragging is off there because Leaflet's mouse maths assumes no
+  rotation. Pins counter-rotate via `--map-bearing`. The rider arrow is a fixed overlay.
 - `.marker-pin` CSS must NOT include `transform: translate(…)`. It conflicts with Leaflet
   positioning.
 - Leaflet listeners call handlers through refs that are updated every render.

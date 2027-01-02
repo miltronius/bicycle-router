@@ -4,7 +4,7 @@ export const BROUTER_URL = (import.meta.env.VITE_BROUTER_URL as string | undefin
 
 export function brouterUrl(waypoints: Pick<Point, 'lat' | 'lng'>[], profile: string): string {
   const lonlats = waypoints.map(w => `${w.lng.toFixed(6)},${w.lat.toFixed(6)}`).join('|');
-  return `${BROUTER_URL}?lonlats=${lonlats}&profile=${encodeURIComponent(profile)}&alternativeidx=0&format=geojson`;
+  return `${BROUTER_URL}?lonlats=${lonlats}&profile=${encodeURIComponent(profile)}&alternativeidx=0&format=geojson&timode=2`;
 }
 
 export async function fetchRoute(waypoints: Pick<Point, 'lat' | 'lng'>[], profile: string, signal?: AbortSignal): Promise<BRouterGeoJSON> {

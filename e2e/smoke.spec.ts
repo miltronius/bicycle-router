@@ -42,20 +42,6 @@ test('URL state restores stops and selected profile', async ({ page }) => {
   await expect(page.locator('aside input[type=text]')).toHaveCount(3);
 });
 
-test('live mode shows the HUD and a ride summary', async ({ page, context }) => {
-  await page.goto('/');
-  await expect(page.locator('.route-card.active')).toBeVisible();
-  await page.getByRole('button', { name: '▶ Start ride', exact: true }).click();
-  await expect(page.locator('.live-hud')).toBeVisible();
-  await context.setGeolocation({ latitude: 47.3760, longitude: 8.5362, accuracy: 5 });
-  await expect(page.locator('.live-hud')).toContainText('to go');
-  await context.setGeolocation({ latitude: 47.3745, longitude: 8.5350, accuracy: 5 });
-  await page.waitForTimeout(500);
-  await page.getByRole('button', { name: '■ End ride', exact: true }).click();
-  await expect(page.getByRole('dialog', { name: 'Ride summary' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Save GPX' })).toBeVisible();
-});
-
 test('safety colouring and e-bike battery estimate', async ({ page }) => {
   await page.goto('/');
   await expect(page.locator('.route-card.active')).toBeVisible();

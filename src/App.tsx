@@ -1,12 +1,13 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { DEFAULT_POINT_A, DEFAULT_POINT_B, DEFAULT_PROFILE_KEYS, PROFILES } from './constants';
+import { DEFAULT_POINT_A, DEFAULT_POINT_B, DEFAULT_PROFILE_KEYS, PROFILES, SIMPLE_MAP_ID } from './constants';
 import type { Point, HoverLatLng, Route } from './types';
 import MapView from './components/MapView';
-import type { ColorBy } from './components/MapView';
+import type { ColorBy, LiveView } from './components/MapView';
 import Sidebar from './components/Sidebar';
 import ElevationPanel from './components/ElevationPanel';
 import LiveHUD from './components/LiveHUD';
 import RideSummary from './components/RideSummary';
+import type { FinishedRide, RidePlan } from './components/RideSummary';
 import { useRoutes } from './hooks/useRoutes';
 import { useGeolocation } from './hooks/useGeolocation';
 import { useWakeLock } from './hooks/useWakeLock';
@@ -14,18 +15,16 @@ import { reverseGeocode } from './services/geocode';
 import { fetchPoisAlong } from './services/overpass';
 import { decodeState, encodeState, inBounds } from './lib/url';
 import { load, save } from './lib/storage';
-import { formatLatLng, snapToLine } from './lib/geo';
-import { DEFAULT_RIDER } from './lib/physics';
+import { formatLatLng, pointAtDistance, snapToLine } from './lib/geo';
+import { DEFAULT_RIDER, estimateRide } from './lib/physics';
 import type { RiderSettings } from './lib/physics';
 import { POI_CATEGORIES } from './lib/poi';
 import type { Poi, PoiCategory } from './lib/poi';
-import { initialTracker, shouldReroute, updateTracker } from './lib/live';
-import type { TrackerState } from './lib/live';
+import { initialTracker, rematch, remainingStops, rerouteReason, updateTracker } from './lib/live';
+import type { RouteOrigin, TrackerState } from './lib/live';
 
 export type PaceMode = 'brouter' | 'mine';
 export interface PoiOnRoute extends Poi { distAlong: number; offset: number }
-
-const REROUTE_COOLDOWN_MS = 30000;
 
 function initialWaypoints(): (Point | null)[] {
   const fromUrl = decodeState(window.location.search).waypoints;
@@ -69,19 +68,22 @@ export default function App() {
   const [live, setLive]             = useState(false);
   const [liveProfile, setLiveProfile] = useState<string | null>(null);
   const [tracker, setTracker]       = useState<TrackerState>(initialTracker);
-  const [finishedRide, setFinishedRide] = useState<TrackerState | null>(null);
-  const lastRerouteRef = useRef(0);
+  const [liveView, setLiveView]     = useState<LiveView>('nav');
+  const [following, setFollowing]   = useState(true); // false after the rider pans the map away
+  const [updateMin, setUpdateMin]   = useState<number>(() => load('zv.liveUpdate', 5)); // 0 = off
+  const [ridePlan, setRidePlan]     = useState<RidePlan | null>(null);
+  const [finishedRide, setFinishedRide] = useState<FinishedRide | null>(null);
+  /** Where the live route was last calculated from. */
+  const routeOriginRef = useRef<RouteOrigin | null>(null);
+  const hudRef = useRef<HTMLDivElement>(null);
 
   const { fix, error: geoError } = useGeolocation(locating || live);
   useWakeLock(live);
 
   const effectiveProfiles = live && liveProfile ? [liveProfile] : profileKeys;
-  const { routes, loading, error } = useRoutes(waypoints, effectiveProfiles);
+  const { routes, loading, error } = useRoutes(waypoints, effectiveProfiles, live);
 
-  // Keep the last good route on screen while a live reroute is loading.
-  const lastRouteRef = useRef<Route | null>(null);
-  const activeRoute: Route | null = routes[activeRouteIdx] ?? routes[0] ?? (live ? lastRouteRef.current : null);
-  useEffect(() => { if (routes[activeRouteIdx]) lastRouteRef.current = routes[activeRouteIdx]; }, [routes, activeRouteIdx]);
+  const activeRoute: Route | null = routes[activeRouteIdx] ?? routes[0] ?? null;
 
   // Refs mirror state so stable callbacks can read current values without stale closures
   const waypointsRef = useRef(waypoints);
@@ -102,6 +104,7 @@ export default function App() {
   useEffect(() => { save('zv.basemap', baseMap); }, [baseMap]);
   useEffect(() => { save('zv.overlays', overlays); }, [overlays]);
   useEffect(() => { save('zv.poicats', poiCats); }, [poiCats]);
+  useEffect(() => { save('zv.liveUpdate', updateMin); }, [updateMin]);
   useEffect(() => {
     if (live) return; // don't spam the URL with live reroutes
     const complete = waypoints.every(Boolean) ? (waypoints as Point[]) : undefined;
@@ -226,25 +229,46 @@ export default function App() {
   const startLive = useCallback((idx: number) => {
     const r = routes[idx];
     if (!r) return;
+    const est = estimateRide(r.profilePoints, rider);
+    setRidePlan({
+      name: r.name,
+      distanceM: r.summary.lengthM,
+      timeS: paceMode === 'mine' && est.timeS > 0 ? est.timeS : r.summary.timeS,
+      ascentM: r.summary.ascentM,
+      coords: r.data.features[0].geometry.coordinates,
+      cum: r.cum,
+      waypoints: waypointsRef.current,
+    });
     setActiveRouteIdx(idx);
     setPreferredProfile(r.key);
     setLiveProfile(r.key);
     setTracker(initialTracker());
-    lastRerouteRef.current = 0;
+    routeOriginRef.current = null;
+    setLiveView('nav');
+    setFollowing(true);
+    setFinishedRide(null);
     setLive(true);
     setMobileSheetOpen(false);
-    setRecenterNonce(n => n + 1);
-  }, [routes]);
+  }, [routes, rider, paceMode]);
 
   const stopLive = useCallback(() => {
     setLive(false);
     setLiveProfile(null);
-    setFinishedRide(t => (tracker.track.length > 1 ? tracker : t));
-  }, [tracker]);
+    if (!ridePlan) return;
+    const total = activeRoute?.cum[activeRoute.cum.length - 1] ?? 0;
+    setFinishedRide({ tracker, plan: ridePlan, remainingM: Math.max(0, total - tracker.distAlong) });
+    setWaypoints(ridePlan.waypoints); // live updates replaced the start — bring the plan back
+  }, [tracker, ridePlan, activeRoute]);
 
-  // Reset route matching when the route geometry changes (reroute / new stop)
+  const changeLiveView = useCallback((v: LiveView) => { setLiveView(v); setFollowing(true); }, []);
+
+  // Match the rider to the new geometry when the route changes (reroute / new stop)
+  const fixRef = useRef(fix);
+  useEffect(() => { fixRef.current = fix; }, [fix]);
   useEffect(() => {
-    setTracker(t => ({ ...t, segIdx: undefined, offRouteSince: null }));
+    if (!activeRoute) return;
+    setTracker(t => rematch(t, fixRef.current, activeRoute.data.features[0].geometry.coordinates, activeRoute.cum));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the track itself changes
   }, [routeSig]);
 
   // Feed GPS fixes into the tracker
@@ -254,20 +278,40 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- run per fix only
   }, [fix, live]);
 
-  // Off-route → reroute from the current position to the remaining stops
+  /** Recalculate from the current position through the stops still ahead. */
+  const updateLiveRoute = useCallback((message: string) => {
+    if (!fix || !activeRoute) return;
+    routeOriginRef.current = { lat: fix.lat, lng: fix.lng, t: fix.timestamp };
+    const pts = waypointsRef.current.filter(Boolean) as Point[];
+    const rest = remainingStops(pts, activeRoute.data.features[0].geometry.coordinates, activeRoute.cum, tracker.distAlong);
+    setWaypoints([{ lat: fix.lat, lng: fix.lng, name: 'My position' }, ...rest]);
+    setFlashMsg(message);
+  }, [fix, activeRoute, tracker.distAlong]);
+
+  // Reroute when off the line, and refresh the route on the chosen interval
   useEffect(() => {
     if (!live || !fix || !activeRoute || loading) return;
-    const now = Date.now();
-    if (!shouldReroute(tracker, fix.timestamp) || now - lastRerouteRef.current < REROUTE_COOLDOWN_MS) return;
-    lastRerouteRef.current = now;
-    const coords = activeRoute.data.features[0].geometry.coordinates;
-    const pts = waypointsRef.current.filter(Boolean) as Point[];
-    const remaining = pts.slice(1).filter(p =>
-      (snapToLine([p.lng, p.lat], coords, activeRoute.cum)?.distAlong ?? Infinity) > tracker.distAlong);
-    const rest = remaining.length ? remaining : [pts[pts.length - 1]];
-    setWaypoints([{ lat: fix.lat, lng: fix.lng, name: 'My position' }, ...rest]);
-    setFlashMsg('Off route — recalculating…');
-  }, [tracker, fix, live, activeRoute, loading]);
+    // The interval counts from the first fix, not from the epoch
+    const origin = routeOriginRef.current;
+    const total = activeRoute.cum[activeRoute.cum.length - 1] ?? 0;
+    const reason = rerouteReason(tracker, fix, origin, origin ? updateMin * 60000 : 0, total - tracker.distAlong);
+    if (reason) updateLiveRoute(reason === 'off-route' ? 'Off route — recalculating…' : 'Updating route from your position…');
+    else if (!origin && tracker.offRouteSince === null) routeOriginRef.current = { lat: fix.lat, lng: fix.lng, t: fix.timestamp };
+  }, [tracker, fix, live, activeRoute, loading, updateMin, updateLiveRoute]);
+
+  useEffect(() => {
+    if (live && error) setFlashMsg('Couldn’t update the route — keeping the current one.');
+  }, [live, error]);
+
+  // While on the route, show the rider on the line rather than at the raw GPS position
+  const navPos = useMemo(() => {
+    if (!live || !fix) return null;
+    if (activeRoute && tracker.segIdx !== undefined && tracker.offRouteSince === null) {
+      const [lng, lat] = pointAtDistance(activeRoute.data.features[0].geometry.coordinates, activeRoute.cum, tracker.distAlong);
+      return { lat, lng };
+    }
+    return { lat: fix.lat, lng: fix.lng };
+  }, [live, fix, activeRoute, tracker.segIdx, tracker.offRouteSince, tracker.distAlong]);
 
   // ── Panel resizing (pointer events → mouse + touch + pen) ────────
   const startDrag = useCallback((e: React.PointerEvent, onMove: (dx: number, dy: number) => void) => {
@@ -318,7 +362,7 @@ export default function App() {
 
   return (
     <div
-      className={`app${live ? ' is-live' : ''}`}
+      className={`app${live ? ` is-live live-${liveView}` : ''}`}
       style={{
         '--sidebar-width':   `${sidebarWidth}px`,
         '--elevation-height': `${elevationHeight}px`,
@@ -396,12 +440,17 @@ export default function App() {
         activeRouteIdx={activeRouteIdx}
         hoverLatLng={hoverLatLng}
         colorBy={colorBy}
-        baseMap={baseMap}
+        baseMap={live && liveView === 'nav' ? SIMPLE_MAP_ID : baseMap}
         overlays={overlays}
         pois={poisOnRoute}
         userFix={fix}
         recenterNonce={recenterNonce}
-        follow={live}
+        live={live}
+        camera={live && following ? liveView : 'free'}
+        navPos={navPos}
+        course={tracker.course}
+        hudRef={hudRef}
+        onUserPan={() => setFollowing(false)}
         onMapClick={handleMapClick}
         onDragEnd={handleDragEnd}
         onRouteClick={handleSelectRoute}
@@ -416,15 +465,24 @@ export default function App() {
           rider={rider}
           pois={poisOnRoute}
           rerouting={loading}
+          notice={flashMsg}
+          view={liveView}
+          following={following}
+          updateMin={updateMin}
+          destination={waypoints[waypoints.length - 1]?.name ?? 'destination'}
+          hudRef={hudRef}
+          onViewChange={changeLiveView}
+          onUpdateMinChange={setUpdateMin}
+          onUpdateNow={() => updateLiveRoute('Updating route from your position…')}
           poiCats={poiCats}
           onPoiCatsChange={setPoiCats}
           onAddPoi={handleAddPoi}
           onStop={stopLive}
-          onRecenter={() => setRecenterNonce(n => n + 1)}
+          onRecenter={() => setFollowing(true)}
         />
       )}
       {finishedRide && !live && (
-        <RideSummary tracker={finishedRide} routeName={activeRoute?.name ?? 'Ride'} onClose={() => setFinishedRide(null)} />
+        <RideSummary ride={finishedRide} onClose={() => setFinishedRide(null)} />
       )}
       <ElevationPanel
         route={activeRoute}

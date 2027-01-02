@@ -45,7 +45,8 @@ export function mockRoute(lonlats: string, profile: string): Json {
   return {
     type: 'FeatureCollection',
     features: [{ type: 'Feature', geometry: { type: 'LineString', coordinates: coords },
-      properties: { 'track-length': String(Math.round(len)), 'total-time': String(Math.round(len / 5)), 'filtered ascend': '150', messages: msgs } }],
+      properties: { 'track-length': String(Math.round(len)), 'total-time': String(Math.round(len / 5)), 'filtered ascend': '150', messages: msgs,
+        voicehints: [[12, 5, 0, 0, 90], [30, 2, 0, 0, -85], [45, 13, 2, 0, 40]] } }],
   };
 }
 

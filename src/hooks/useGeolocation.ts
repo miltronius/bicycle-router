@@ -8,6 +8,8 @@ export interface GeoFix {
   heading: number | null;
   /** m/s; null when unknown. */
   speed: number | null;
+  /** Metres; null when unknown. */
+  altitude: number | null;
   timestamp: number;
 }
 
@@ -34,6 +36,7 @@ export function useGeolocation(enabled: boolean, maxAccuracy = 60) {
           lat: c.latitude, lng: c.longitude, accuracy: c.accuracy,
           heading: c.heading !== null && !Number.isNaN(c.heading) ? c.heading : null,
           speed: c.speed !== null && !Number.isNaN(c.speed) ? c.speed : null,
+          altitude: c.altitude !== null && !Number.isNaN(c.altitude) ? c.altitude : null,
           timestamp: pos.timestamp,
         });
       },
