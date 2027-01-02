@@ -129,3 +129,22 @@ test('updates the route on the interval, then compares planned and ridden', asyn
   await expect(page).toHaveURL(/wp=47\.37730%2C8\.53740|wp=47\.37730,8\.53740/);
   await expect(page.locator('.route-card')).toHaveCount(5);
 });
+
+test('ending the ride while a reroute starts still restores the plan', async ({ page }) => {
+  // The reroute runs in a React effect just after the fix, so try the click at several moments around it
+  for (let delay = 0; delay < 6; delay++) {
+    await startRide(page);
+    for (let i = 1; i <= 3; i++) await fix(page, 1000 + i * 50, i * 10);
+    await fix(page, 1200, 100, { east: 300 });
+    await page.evaluate(async ({ f, delay }) => {
+      const end = Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes('End ride'))!;
+      (window as unknown as GpsWindow).pushFix(f);
+      const { port1, port2 } = new MessageChannel();
+      for (let n = 0; n < delay; n++) await new Promise(r => { port1.onmessage = r; port2.postMessage(0); });
+      end.click();
+    }, { delay, f: { timestamp: T0 + 110000, coords: { latitude: 47.3675, longitude: 8.5340, accuracy: 5, speed: null, heading: null, altitude: null } } });
+    await expect(page.getByRole('dialog', { name: 'Ride summary' })).toBeVisible();
+    await expect(page.locator('.route-card')).toHaveCount(5);
+    expect(new URL(page.url()).searchParams.get('wp'), `click after ${delay} tasks`).toMatch(/^47\.37730,8\.53740/);
+  }
+});

@@ -76,6 +76,8 @@ export default function App() {
   /** Where the live route was last calculated from. */
   const routeOriginRef = useRef<RouteOrigin | null>(null);
   const hudRef = useRef<HTMLDivElement>(null);
+  /** Flips synchronously on start/stop: a reroute effect still pending when the ride ends must not replace the restored plan. */
+  const ridingRef = useRef(false);
 
   const { fix, error: geoError } = useGeolocation(locating || live);
   useWakeLock(live);
@@ -247,11 +249,13 @@ export default function App() {
     setLiveView('nav');
     setFollowing(true);
     setFinishedRide(null);
+    ridingRef.current = true;
     setLive(true);
     setMobileSheetOpen(false);
   }, [routes, rider, paceMode]);
 
   const stopLive = useCallback(() => {
+    ridingRef.current = false;
     setLive(false);
     setLiveProfile(null);
     if (!ridePlan) return;
@@ -280,7 +284,7 @@ export default function App() {
 
   /** Recalculate from the current position through the stops still ahead. */
   const updateLiveRoute = useCallback((message: string) => {
-    if (!fix || !activeRoute) return;
+    if (!ridingRef.current || !fix || !activeRoute) return;
     routeOriginRef.current = { lat: fix.lat, lng: fix.lng, t: fix.timestamp };
     const pts = waypointsRef.current.filter(Boolean) as Point[];
     const rest = remainingStops(pts, activeRoute.data.features[0].geometry.coordinates, activeRoute.cum, tracker.distAlong);
