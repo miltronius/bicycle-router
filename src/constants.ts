@@ -32,6 +32,9 @@ export const API_KEYS = {
   maptiler:      (import.meta.env.VITE_MAPTILER_KEY as string | undefined) ?? '',      // 100k tiles/mo
 };
 
+/** Basemap used while navigating in live mode. */
+export const SIMPLE_MAP_ID = 'simple';
+
 // --- Tile provider list (keyed providers first, then keyless fallbacks) ---
 export function buildTileProviders(keys: typeof API_KEYS): TileProvider[] {
   return [
@@ -63,15 +66,16 @@ export function buildTileProviders(keys: typeof API_KEYS): TileProvider[] {
     { id: 'osm-de', name: 'OSM Germany',
       url: 'https://{s}.tile.openstreetmap.de/{z}/{x}/{y}.png',
       opts: { subdomains: 'abc', maxZoom: 18, attribution: '&copy; <a href="https://openstreetmap.org/copyright">OpenStreetMap</a>' } },
-    { id: 'carto', name: 'CARTO Voyager',
-      url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
-      opts: { subdomains: 'abcd', maxZoom: 19, attribution: '&copy; OSM &copy; CARTO' } },
     { id: 'opentopomap', name: 'OpenTopoMap',
       url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
       opts: { subdomains: 'abc', maxZoom: 17, attribution: 'Map data: &copy; OpenStreetMap | Style: &copy; OpenTopoMap (CC-BY-SA)' } },
     { id: 'osm', name: 'OSM Standard',
       url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
       opts: { maxZoom: 19, attribution: '&copy; <a href="https://openstreetmap.org/copyright">OpenStreetMap</a>' } },
+    // Label-free, so nothing is upside down when live navigation rotates the map
+    { id: SIMPLE_MAP_ID, name: 'Simple (no labels)',
+      url: 'https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.swisstlm3d-karte-farbe.3d/default/current/3857/{z}/{x}/{y}.jpeg',
+      opts: { maxZoom: 20, maxNativeZoom: 19, attribution: '&copy; <a href="https://www.swisstopo.admin.ch/">swisstopo</a>' } },
   ];
 }
 

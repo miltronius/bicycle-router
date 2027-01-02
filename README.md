@@ -51,7 +51,7 @@ VITE_MAPTILER_KEY=        # maptiler.com — outdoor basemap
 VITE_BROUTER_URL=         # self-hosted BRouter instead of brouter.de
 ```
 
-Without keys the app uses free providers (swisstopo, CyclOSM, ESRI, OSM, CARTO) with automatic failover.
+Without keys the app uses free providers (swisstopo, CyclOSM, ESRI, OSM) with automatic failover.
 
 ## Scripts
 

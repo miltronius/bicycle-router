@@ -7,6 +7,19 @@ _Status as of 2026-11-04. Based on a review of the code on `main` (commit `027e5
 
 ## 0. Progress log (updated as work lands)
 
+### 2027-01-02 — Live mode v2 (#6)
+
+| Item | Status | Notes |
+|---|---|---|
+| Navigate view | ✅ | Heading-up map, turn banner from BRouter `voicehints`, label-free swisstopo basemap |
+| Overview view | ✅ | Rider, whole route and destination, fitted around the HUD |
+| Phantom speed fix | ✅ | Wi-Fi/GPS jumps no longer count as riding |
+| Periodic route update | ✅ | Off / 1 / 2 / 5 / 10 min from the live position, plus "now" |
+| Planned vs ridden | ✅ | Distance, time, average, climb and share on the planned route |
+| CARTO basemap | removed | Its keyless tiles now carry an "API KEY REQUIRED" watermark |
+
+Still open for #6: spoken turn instructions. Street names aren't in BRouter's hints.
+
 ### 2026-11-04 — v0.2.0 on `claude/admiring-cray-1pgp03`
 
 | Item | Status | Notes |

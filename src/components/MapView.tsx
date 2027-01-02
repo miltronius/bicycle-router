@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { RefObject } from 'react';
 import L from 'leaflet';
-import { INITIAL_CENTER, INITIAL_ZOOM, BOUNDS_SW, BOUNDS_NE, API_KEYS, OVERLAYS, buildTileProviders } from '../constants';
+import { INITIAL_CENTER, INITIAL_ZOOM, BOUNDS_SW, BOUNDS_NE, API_KEYS, OVERLAYS, SIMPLE_MAP_ID, buildTileProviders } from '../constants';
 import type { Point, Route, HoverLatLng, TileProvider } from '../types';
 import type { GeoFix } from '../hooks/useGeolocation';
 import type { PoiOnRoute } from '../App';
@@ -12,6 +13,8 @@ import { classifySafety, classifySurface, runsBy, SAFETY_COLORS, SURFACE_COLORS 
 export const TILE_PROVIDERS: TileProvider[] = buildTileProviders(API_KEYS);
 
 export type ColorBy = 'profile' | 'safety' | 'surface';
+/** Live mode: 'nav' follows the rider heading-up, 'overview' shows rider, route and destination. */
+export type LiveView = 'nav' | 'overview';
 
 interface RouteDrawing {
   layer: L.LayerGroup;
@@ -31,7 +34,14 @@ interface Props {
   pois:           PoiOnRoute[];
   userFix:        GeoFix | null;
   recenterNonce:  number;
-  follow:         boolean;
+  live:           boolean;
+  /** Who controls the map: the user ('free') or one of the live views. */
+  camera:         'free' | LiveView;
+  navPos:         { lat: number; lng: number } | null;
+  /** Travel direction (° from north) that should point up in the nav view. */
+  course:         number | null;
+  hudRef:         RefObject<HTMLDivElement | null>;
+  onUserPan:      () => void;
   onMapClick:     (lat: number, lng: number) => void;
   onDragEnd:      (idx: number, lat: number, lng: number) => void;
   onRouteClick:   (idx: number) => void;
@@ -73,11 +83,21 @@ function sliceCoords(coords: number[][], cum: number[], from: number, to: number
   return out;
 }
 
+interface Layout { w: number; h: number; right: number; bottom: number }
+
+/** Rider position on screen and the half-size of a square map that covers the area at any rotation. */
+function navGeometry(l: Layout): { x: number; y: number; r: number } {
+  const x = Math.round(l.w / 2);
+  const y = Math.round((l.h - l.bottom) * 0.7);
+  return { x, y, r: Math.ceil(Math.hypot(x, Math.max(y, l.h - y))) };
+}
+
 export default function MapView({
   waypoints, routes, activeRoute, activeRouteIdx, hoverLatLng, colorBy, baseMap, overlays, pois,
-  userFix, recenterNonce, follow,
+  userFix, recenterNonce, live, camera, navPos, course, hudRef, onUserPan,
   onMapClick, onDragEnd, onRouteClick, onLocate, onAddPoi,
 }: Props) {
+  const areaRef         = useRef<HTMLDivElement>(null);
   const containerRef    = useRef<HTMLDivElement>(null);
   const mapRef          = useRef<L.Map | null>(null);
   const markersRef      = useRef<L.Marker[]>([]);
@@ -92,6 +112,7 @@ export default function MapView({
 
   const [tileStatus, setTileStatus]       = useState<string | null>('Loading tiles…');
   const [showTileError, setShowTileError] = useState(false);
+  const [layout, setLayout]               = useState<Layout | null>(null);
   const [center, setCenter]               = useState<L.LatLng>(L.latLng(INITIAL_CENTER));
 
   // Keep callback refs fresh so map event listeners never hold stale closures
@@ -99,11 +120,15 @@ export default function MapView({
   const onDragEndRef    = useRef(onDragEnd);
   const onRouteClickRef = useRef(onRouteClick);
   const onAddPoiRef     = useRef(onAddPoi);
+  const onUserPanRef    = useRef(onUserPan);
+  const cameraRef       = useRef(camera);
   useEffect(() => {
     onMapClickRef.current   = onMapClick;
     onDragEndRef.current    = onDragEnd;
     onRouteClickRef.current = onRouteClick;
     onAddPoiRef.current     = onAddPoi;
+    onUserPanRef.current    = onUserPan;
+    cameraRef.current       = camera;
   });
 
   // Tile loading with failover. In 'auto' mode, try providers in order; with an
@@ -132,6 +157,7 @@ export default function MapView({
     tileTimerRef.current = setTimeout(() => {
       if (succeeded) return;
       if (auto) activateProviderRef.current(idx + 1, map, true);
+      else if (p.id === SIMPLE_MAP_ID) activateProviderRef.current(0, map, true); // never navigate on a blank map
       else setTileStatus(`${p.name} is slow to respond…`);
     }, 4000);
 
@@ -162,6 +188,7 @@ export default function MapView({
       if (validBounds.contains(e.latlng)) onMapClickRef.current(e.latlng.lat, e.latlng.lng);
     });
     map.on('moveend', () => setCenter(map.getCenter()));
+    map.on('dragstart', () => { if (cameraRef.current !== 'free') onUserPanRef.current(); });
 
     // Fix blank map from grid-layout sizing races
     const timers = [100, 500].map(ms => setTimeout(() => map.invalidateSize(), ms));
@@ -245,12 +272,12 @@ export default function MapView({
       routeDrawings.current.push({ layer, line, halo });
     });
 
-    if (!follow) {
+    if (!live) {
       const allCoords = routes.flatMap(r =>
         r.data.features[0].geometry.coordinates.map(c => [c[1], c[0]] as L.LatLngTuple));
       map.fitBounds(L.latLngBounds(allCoords).pad(0.1));
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- don't refit when follow toggles
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- don't refit when live toggles
   }, [routes]);
 
   // ── Active route style ────────────────────────────────────────────
@@ -258,11 +285,11 @@ export default function MapView({
     routeDrawings.current.forEach(({ line, halo }, i) => {
       const active = i === activeRouteIdx;
       const classMode = colorBy !== 'profile';
-      line.setStyle({ weight: active ? 4.5 : 3, opacity: active ? (classMode ? 0 : 1) : 0.45 });
-      halo.setStyle({ weight: active ? (classMode ? 8 : 7) : 5, opacity: active ? 0.95 : 0.4 });
+      line.setStyle({ weight: active ? (live ? 8 : 4.5) : 3, opacity: active ? (classMode ? 0 : 1) : 0.45 });
+      halo.setStyle({ weight: active ? (live ? 12 : classMode ? 8 : 7) : 5, opacity: active ? 0.95 : 0.4 });
       if (active) { halo.bringToFront(); line.bringToFront(); }
     });
-  }, [activeRouteIdx, routes, colorBy]);
+  }, [activeRouteIdx, routes, colorBy, live]);
 
   // ── Safety / surface colouring of the active route (#11) ──────────
   useEffect(() => {
@@ -280,9 +307,9 @@ export default function MapView({
     for (const run of runsBy(activeRoute.segments, fn)) {
       const pts = sliceCoords(coords, activeRoute.cum, run.from * k, run.to * k);
       if (pts.length < 2) continue;
-      L.polyline(pts, { color: colors[run.cls], weight: 5, opacity: 1, lineCap: 'butt', interactive: false }).addTo(layer);
+      L.polyline(pts, { color: colors[run.cls], weight: live ? 8 : 5, opacity: 1, lineCap: 'butt', interactive: false }).addTo(layer);
     }
-  }, [activeRoute, colorBy]);
+  }, [activeRoute, colorBy, live]);
 
   // ── POI markers (#10) ─────────────────────────────────────────────
   useEffect(() => {
@@ -321,7 +348,7 @@ export default function MapView({
     const layer = userLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
-    if (!userFix) return;
+    if (!userFix || camera === 'nav') return; // the nav view draws its own fixed arrow
     const ll: L.LatLngTuple = [userFix.lat, userFix.lng];
     L.circle(ll, { radius: userFix.accuracy, color: '#2b6cb0', weight: 1, fillOpacity: 0.08, interactive: false }).addTo(layer);
     const heading = userFix.heading;
@@ -334,10 +361,9 @@ export default function MapView({
         iconSize: [22, 22], iconAnchor: [11, 11],
       }),
     }).addTo(layer);
-    if (follow) mapRef.current?.panTo(ll, { animate: true });
-  }, [userFix, follow]);
+  }, [userFix, camera]);
 
-  // Recenter on the user when asked (locate button / live start)
+  // Recenter on the user when asked (locate button)
   const userFixRef = useRef(userFix);
   useEffect(() => { userFixRef.current = userFix; }, [userFix]);
   const pendingRecenter = useRef(false);
@@ -346,8 +372,113 @@ export default function MapView({
     const map = mapRef.current;
     if (!map || !pendingRecenter.current || !userFix) return;
     pendingRecenter.current = false;
-    map.flyTo([userFix.lat, userFix.lng], Math.max(map.getZoom(), follow ? 17 : 15), { duration: 0.8 });
-  }, [userFix, recenterNonce, follow]);
+    map.flyTo([userFix.lat, userFix.lng], Math.max(map.getZoom(), 15), { duration: 0.8 });
+  }, [userFix, recenterNonce]);
+
+  // ── Live cameras (#6) ─────────────────────────────────────────────
+  // Measure the map area and the part the live HUD covers
+  useEffect(() => {
+    const area = areaRef.current;
+    if (!area) return;
+    const measure = () => {
+      const a = area.getBoundingClientRect();
+      const h = hudRef.current?.getBoundingClientRect();
+      // A wide HUD is the phone's bottom panel; otherwise it's the desktop's right-hand card
+      const bottomSheet = !!h && h.width > a.width * 0.6;
+      setLayout({
+        w: a.width, h: a.height,
+        right:  h && !bottomSheet ? Math.max(0, a.right - h.left) : 0,
+        bottom: h && bottomSheet ? Math.max(0, a.bottom - h.top) : 0,
+      });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(area);
+    if (hudRef.current) observer.observe(hudRef.current);
+    return () => observer.disconnect();
+  }, [live, hudRef]);
+
+  // Nav view: Leaflet can't rotate, so the map becomes a square centred on the
+  // rider, big enough to cover the area at any angle, and CSS rotates it.
+  const nav = camera === 'nav' && navPos && layout ? navGeometry(layout) : null;
+  const navSize = nav ? `${nav.x},${nav.y},${nav.r}` : '';
+  const bearingRef = useRef(0);
+  const navZoomRef = useRef(17);
+  useLayoutEffect(() => {
+    const map = mapRef.current, el = containerRef.current;
+    if (!map || !el) return;
+    const keep = map.getCenter();
+    if (nav && navPos) {
+      Object.assign(el.style, { inset: 'auto', left: `${nav.x - nav.r}px`, top: `${nav.y - nav.r}px`, width: `${nav.r * 2}px`, height: `${nav.r * 2}px` });
+      map.dragging.disable();
+      map.options.touchZoom = map.options.scrollWheelZoom = map.options.doubleClickZoom = 'center';
+      map.closePopup();
+      map.invalidateSize({ pan: false, animate: false });
+      map.setView([navPos.lat, navPos.lng], navZoomRef.current, { animate: false });
+      return () => { navZoomRef.current = map.getZoom(); };
+    }
+    if (!map.dragging.enabled()) {
+      Object.assign(el.style, { width: '', height: '', transform: '', inset: '0' });
+      bearingRef.current = 0;
+      map.dragging.enable();
+      map.options.touchZoom = map.options.scrollWheelZoom = map.options.doubleClickZoom = true;
+      map.invalidateSize({ pan: false, animate: false });
+      map.setView(keep, map.getZoom(), { animate: false });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- re-layout only when the geometry changes; the effect below follows the rider
+  }, [navSize]);
+
+  // Glide the map under the rider and turn the travel direction up
+  useEffect(() => {
+    const map = mapRef.current, el = containerRef.current;
+    if (!map || !el || !navSize || !navPos) return;
+    map.panTo([navPos.lat, navPos.lng], { animate: true, duration: 0.9, easeLinearity: 1 });
+    if (course !== null) bearingRef.current += ((course - bearingRef.current) % 360 + 540) % 360 - 180; // shortest way round
+    el.style.transform = `rotate(${-bearingRef.current}deg)`;
+    el.style.setProperty('--map-bearing', `${bearingRef.current}deg`);
+  }, [navPos, course, navSize]);
+
+  // A drag in the nav view hands the map back to the user (until "Recenter")
+  useEffect(() => {
+    const area = containerRef.current;
+    if (!area || camera !== 'nav') return;
+    const down = new Map<number, [number, number]>();
+    const onDown = (e: PointerEvent) => down.set(e.pointerId, [e.clientX, e.clientY]);
+    const onMove = (e: PointerEvent) => {
+      const p = down.get(e.pointerId);
+      if (p && down.size === 1 && Math.hypot(e.clientX - p[0], e.clientY - p[1]) > 12) onUserPanRef.current();
+    };
+    const onUp = (e: PointerEvent) => down.delete(e.pointerId);
+    area.addEventListener('pointerdown', onDown);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      area.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [camera]);
+
+  // Overview: fit rider, whole route and destination into the uncovered part of the map
+  const fitOverview = useRef<() => void>(() => {});
+  useEffect(() => {
+    fitOverview.current = () => {
+      const map = mapRef.current;
+      if (!map || !layout || !activeRoute) return;
+      const b = L.latLngBounds(activeRoute.data.features[0].geometry.coordinates.map(c => [c[1], c[0]] as L.LatLngTuple));
+      if (userFix) b.extend([userFix.lat, userFix.lng]);
+      map.fitBounds(b, { paddingTopLeft: [40, 50], paddingBottomRight: [layout.right + 40, layout.bottom + 30], maxZoom: 17 });
+    };
+  });
+  useEffect(() => {
+    if (camera === 'overview') fitOverview.current();
+  }, [camera, layout, activeRoute]);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (camera === 'overview' && map && userFix && !map.getBounds().contains([userFix.lat, userFix.lng])) fitOverview.current();
+  }, [camera, userFix]);
 
   // ── Elevation hover marker ────────────────────────────────────────
   useEffect(() => {
@@ -363,16 +494,31 @@ export default function MapView({
   }, [hoverLatLng, activeRoute]);
 
   return (
-    <div className="area-map" style={{ position: 'relative', minHeight: 400 }}>
+    <div ref={areaRef} className={`area-map${nav ? ' nav-view' : ''}`} style={{ minHeight: 400, overflow: 'hidden' }}>
       {/* Leaflet mount point — absolute so height works regardless of grid sizing */}
       <div ref={containerRef} style={{ position: 'absolute', inset: 0 }} className="bg-paper-2" />
+
+      {/* Nav view: the rider stays put and the map moves underneath */}
+      {nav && (
+        <>
+          <svg className="nav-arrow absolute z-[600] pointer-events-none" style={{ left: nav.x - 24, top: nav.y - 24 }} width="48" height="48" viewBox="0 0 48 48" aria-label="Your position">
+            <circle cx="24" cy="24" r="22" fill="#2b6cb0" stroke="#fff" strokeWidth="3" />
+            <path d="M24 9 L35 35 L24 29 L13 35 Z" fill="#fff" />
+          </svg>
+          <div
+            className="absolute right-0 z-[500] px-1.5 font-mono text-[9px] text-ink-soft bg-[rgba(244,239,230,0.85)]"
+            style={{ bottom: layout?.bottom ?? 0 }}
+            dangerouslySetInnerHTML={{ __html: TILE_PROVIDERS.find(p => p.id === SIMPLE_MAP_ID)?.opts.attribution ?? '' }}
+          />
+        </>
+      )}
 
       {/* Locate-me button (#3) */}
       <button
         onClick={onLocate}
         title="Show my location"
         aria-label="Show my location"
-        className="absolute left-[10px] top-[84px] z-[500] w-[34px] h-[34px] flex items-center justify-center bg-paper border-2 border-[rgba(0,0,0,0.2)] rounded text-ink hover:bg-paper-2 cursor-pointer"
+        className="hide-live absolute left-[10px] top-[84px] z-[500] w-[34px] h-[34px] flex items-center justify-center bg-paper border-2 border-[rgba(0,0,0,0.2)] rounded text-ink hover:bg-paper-2 cursor-pointer"
       >
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2">
           <circle cx="12" cy="12" r="4" /><path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
@@ -387,7 +533,7 @@ export default function MapView({
 
       {/* Tile-loading status pill */}
       {tileStatus && (
-        <div className="absolute right-3.5 z-[500] flex items-center gap-1.5 bg-paper border border-line rounded px-2.5 py-1.5 font-mono text-[10px] tracking-wider text-ink-soft shadow-soft"
+        <div className="hide-live absolute right-3.5 z-[500] flex items-center gap-1.5 bg-paper border border-line rounded px-2.5 py-1.5 font-mono text-[10px] tracking-wider text-ink-soft shadow-soft"
              style={{ top: '54px' }}>
           <span className="w-2 h-2 rounded-full bg-alpine animate-velo-pulse" />
           {tileStatus}

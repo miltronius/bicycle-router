@@ -21,9 +21,10 @@ export function buildRoute(profileKey: string, data: BRouterGeoJSON): Route {
 
 /**
  * Fetch one route per enabled profile whenever the (complete) waypoint list
- * changes. In-flight requests are aborted when inputs change.
+ * changes. In-flight requests are aborted when inputs change. With `keepStale`
+ * (live mode) the previous routes stay until new ones arrive, and survive a failed update.
  */
-export function useRoutes(waypoints: (Point | null)[], profileKeys: string[]) {
+export function useRoutes(waypoints: (Point | null)[], profileKeys: string[], keepStale = false) {
   const [routes, setRoutes]   = useState<Route[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError]     = useState<string | null>(null);
@@ -46,7 +47,7 @@ export function useRoutes(waypoints: (Point | null)[], profileKeys: string[]) {
     const keys = PROFILES.filter(p => profileKeys.includes(p.key)).map(p => p.key);
     setLoading(true);
     setError(null);
-    setRoutes([]);
+    if (!keepStale) setRoutes([]);
 
     Promise.allSettled(keys.map(k => fetchRoute(wps, k, ctrl.signal))).then(results => {
       if (ctrl.signal.aborted) return;

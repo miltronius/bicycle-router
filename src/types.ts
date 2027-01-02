@@ -38,6 +38,8 @@ export interface BRouterGeoJSON {
       'filtered ascend'?: string;
       'plain-ascend'?: string;
       messages?: string[][];
+      /** Turn hints (`timode=2`): [vertex index, command, roundabout exit, distance to next, angle]. */
+      voicehints?: number[][];
     };
   }];
 }
